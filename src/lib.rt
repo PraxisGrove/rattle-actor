@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-actor`: Pure-Rattle Deterministic Actor Mailboxes & Erlang/OTP Supervision Trees.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - `ActorId` & bounded per-actor FIFO mailboxes with backpressure & dead-letter queue (`DeadLetter`)
+//! - Erlang/OTP `SupervisionStrategy` (`OneForOne`, `OneForAll`) with sliding restart-intensity window
+//!   (`max_restarts` within `window_ms` -> Escalate/Terminate)
+//! - Deterministic single-threaded step scheduler (`ActorSystem::step_all`) for reproducible testing.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ActorId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorState {
+    Running,
+    Restarting,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupervisionStrategy {
+    OneForOne,
+    OneForAll,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    pub from: Option<ActorId>,
+    pub to: ActorId,
+    pub correlation_id: u64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadLetter {
+    pub envelope: Envelope,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct ActorSlot {
+    name: String,
+    state: ActorState,
+    mailbox_cap: usize,
+    mailbox: VecDeque<Envelope>,
+    processed: Vec<Envelope>,
+    restarts: u32,
+}
+
+/// Erlang/OTP-style supervisor managing a group of child actors with restart-intensity protection.
+#[derive(Clone, Debug)]
+pub struct Supervisor {
+    pub strategy: SupervisionStrategy,
+    pub max_restarts: usize,
+    pub window_ms: u64,
+    pub children: Vec<ActorId>,
+    restart_timestamps: VecDeque<u64>,
+    pub escalated: bool,
+}
+
+impl Supervisor {
+    pub fn new(strategy: SupervisionStrategy, max_restarts: usize, window_ms: u64) -> Supervisor {
+        Supervisor {
+            strategy,
+            max_restarts,
+            window_ms,
+            children: Vec::new(),
+            restart_timestamps: VecDeque::new(),
+            escalated: false,
+        }
+    }
+
+    pub fn add_child(&mut self, id: ActorId) {
+        if !self.children.contains(&id) {
+            self.children.push(id);
+        }
+    }
+}
+
+/// Deterministic in-process Actor System with bounded mailboxes, dead letters & OTP supervision.
+pub struct ActorSystem {
+    next_id: u64,
+    actors: BTreeMap<ActorId, ActorSlot>,
+    supervisors: Vec<Supervisor>,
+    dead_letters: Vec<DeadLetter>,
+}
+
+impl ActorSystem {
+    pub fn new() -> ActorSystem {
+        ActorSystem {
+            next_id: 1,
+            actors: BTreeMap::new(),
+            supervisors: Vec::new(),
+            dead_letters: Vec::new(),
+        }
+    }
+
+    pub fn spawn(&mut self, name: &str, mailbox_cap: usize) -> ActorId {
+        let id = ActorId(self.next_id);
+        self.next_id += 1;
+        self.actors.insert(
+            id,
+            ActorSlot {
+                name: String::from(name),
+                state: ActorState::Running,
+                mailbox_cap: mailbox_cap.max(1),
+                mailbox: VecDeque::new(),
+                processed: Vec::new(),
+                restarts: 0,
+            },
+        );
+        id
+    }
+
+    pub fn add_supervisor(&mut self, sup: Supervisor) -> usize {
+        let idx = self.supervisors.len();
+        self.supervisors.push(sup);
+        idx
+    }
+
+    /// Sends an envelope to `to`; routes to `dead_letters` if unknown, stopped, or mailbox full.
+    pub fn send(&mut self, env: Envelope) -> bool {
+        let Some(slot) = self.actors.get_mut(&env.to) else {
+            self.dead_letters.push(DeadLetter {
+                envelope: env,
+                reason: String::from("actor_not_found"),
+            });
+            return false;
+        };
+        if slot.state != ActorState::Running {
+            self.dead_letters.push(DeadLetter {
+                envelope: env,
+                reason: String::from("actor_not_running"),
+            });
+            return false;
+        }
+        if slot.mailbox.len() >= slot.mailbox_cap {
+            self.dead_letters.push(DeadLetter {
+                envelope: env,
+                reason: String::from("mailbox_full"),
+            });
+            return false;
+        }
+        slot.mailbox.push_back(env);
+        true
+    }
+
+    /// Deterministically delivers one message per running actor; returns count delivered.
+    pub fn step_all(&mut self) -> usize {
+        let mut delivered = 0usize;
+        for slot in self.actors.values_mut() {
+            if slot.state == ActorState::Running {
+                if let Some(env) = slot.mailbox.pop_front() {
+                    slot.processed.push(env);
+                    delivered += 1;
+                }
+            }
+        }
+        delivered
+    }
+
+    /// Reports an actor crash at `now_ms`, triggering its supervisor's restart strategy or escalation.
+    pub fn report_crash(&mut self, crashed: ActorId, now_ms: u64) -> ActorState {
+        let sup_idx = self
+            .supervisors
+            .iter()
+            .position(|s| s.children.contains(&crashed));
+        let Some(si) = sup_idx else {
+            if let Some(slot) = self.actors.get_mut(&crashed) {
+                slot.state = ActorState::Stopped;
+            }
+            return ActorState::Stopped;
+        };
+        let sup = &mut self.supervisors[si];
+        while let Some(&ts) = sup.restart_timestamps.front() {
+            if now_ms.saturating_sub(ts) > sup.window_ms {
+                sup.restart_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if sup.restart_timestamps.len() >= sup.max_restarts {
+            sup.escalated = true;
+            let kids = sup.children.clone();
+            for kid in kids {
+                if let Some(slot) = self.actors.get_mut(&kid) {
+                    slot.state = ActorState::Stopped;
+                }
+            }
+            return ActorState::Stopped;
+        }
+        sup.restart_timestamps.push_back(now_ms);
+        let targets = match sup.strategy {
+            SupervisionStrategy::OneForOne => vec![crashed],
+            SupervisionStrategy::OneForAll => sup.children.clone(),
+        };
+        for tid in targets {
+            if let Some(slot) = self.actors.get_mut(&tid) {
+                slot.restarts += 1;
+                slot.state = ActorState::Running;
+            }
+        }
+        ActorState::Running
+    }
+
+    pub fn actor_name(&self, id: ActorId) -> Option<&str> {
+        self.actors.get(&id).map(|s| s.name.as_str())
+    }
+
+    pub fn actor_restarts(&self, id: ActorId) -> u32 {
+        self.actors.get(&id).map(|s| s.restarts).unwrap_or(0)
+    }
+
+    pub fn actor_state(&self, id: ActorId) -> Option<ActorState> {
+        self.actors.get(&id).map(|s| s.state)
+    }
+
+    pub fn processed_count(&self, id: ActorId) -> usize {
+        self.actors.get(&id).map(|s| s.processed.len()).unwrap_or(0)
+    }
+
+    pub fn dead_letters(&self) -> &[DeadLetter] {
+        &self.dead_letters
+    }
+}
+
+impl Default for ActorSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actor_mailboxes_dead_letters_and_otp_supervision_escalation() {
+        let mut sys = ActorSystem::new();
+        let a = sys.spawn("matcher", 2);
+        let b = sys.spawn("settler", 2);
+        let mut sup = Supervisor::new(SupervisionStrategy::OneForAll, 2, 10_000);
+        sup.add_child(a);
+        sup.add_child(b);
+        sys.add_supervisor(sup);
+
+        assert!(sys.send(Envelope { from: None, to: a, correlation_id: 1, payload: b"ord1".to_vec() }));
+        assert!(sys.send(Envelope { from: None, to: a, correlation_id: 2, payload: b"ord2".to_vec() }));
+        // 3rd message overflows bounded mailbox (cap=2) -> dead letter!
+        assert!(!sys.send(Envelope { from: None, to: a, correlation_id: 3, payload: b"ord3".to_vec() }));
+        assert_eq!(sys.dead_letters().len(), 1);
+        assert_eq!(sys.dead_letters()[0].reason, "mailbox_full");
+
+        assert_eq!(sys.step_all(), 1);
+        assert_eq!(sys.processed_count(a), 1);
+
+        // OneForAll restarts both a and b up to max_restarts=2, then escalates & stops both on 3rd crash
+        assert_eq!(sys.report_crash(a, 1_000), ActorState::Running);
+        assert_eq!((sys.actor_restarts(a), sys.actor_restarts(b)), (1, 1));
+        assert_eq!(sys.report_crash(a, 2_000), ActorState::Running);
+        assert_eq!((sys.actor_restarts(a), sys.actor_restarts(b)), (2, 2));
+        assert_eq!(sys.report_crash(a, 3_000), ActorState::Stopped);
+        assert_eq!(sys.actor_state(b), Some(ActorState::Stopped));
+    }
+}
