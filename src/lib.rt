@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-actor`: Pure-Rattle Deterministic Actor Mailboxes & Erlang/OTP Supervision Trees.
+//! `rattle-actor`: Pure-Rattle Deterministic Actor Runtime, OTP Supervision, Monitors/Links & Virtual Timers.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - `ActorId` & bounded per-actor FIFO mailboxes with backpressure & dead-letter queue (`DeadLetter`)
-//! - Erlang/OTP `SupervisionStrategy` (`OneForOne`, `OneForAll`) with sliding restart-intensity window
-//!   (`max_restarts` within `window_ms` -> Escalate/Terminate)
-//! - Deterministic single-threaded step scheduler (`ActorSystem::step_all`) for reproducible testing.
+//! - `ActorId` & bounded per-actor priority/FIFO mailboxes with backpressure & `DeadLetter` queue
+//! - Full Erlang/OTP `SupervisionStrategy` (`OneForOne`, `OneForAll`, `RestForOne`) with sliding
+//!   restart-intensity window (`max_restarts` within `window_ms` -> Escalate/Terminate)
+//! - Erlang-style unilateral `monitor(watcher, target)` (`DownNotification`) and bidirectional `link(a, b)`
+//! - Named actor registry (`register_name` / `lookup_name`) & topic Pub/Sub (`subscribe` / `publish_topic`)
+//! - Deterministic virtual-clock timer wheel (`schedule_after`, `schedule_every`, `cancel_timer`,
+//!   `advance_clock`) for reproducible distributed systems simulation.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::string::String;
 use std::vec::Vec;
 
@@ -29,6 +32,8 @@ pub enum ActorState {
 pub enum SupervisionStrategy {
     OneForOne,
     OneForAll,
+    /// Restarts the crashed child AND all sibling children registered after it in startup order.
+    RestForOne,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,17 +50,44 @@ pub struct DeadLetter {
     pub reason: String,
 }
 
+/// Erlang-style `DOWN` notification delivered when a monitored actor permanently stops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownNotification {
+    pub watcher: ActorId,
+    pub watched: ActorId,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct ScheduledTimer {
+    timer_id: u64,
+    fire_at_ms: u64,
+    interval_ms: Option<u64>,
+    to: ActorId,
+    correlation_id: u64,
+    payload: Vec<u8>,
+    cancelled: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ActorSlot {
     name: String,
     state: ActorState,
     mailbox_cap: usize,
+    high_mailbox: VecDeque<Envelope>,
     mailbox: VecDeque<Envelope>,
     processed: Vec<Envelope>,
+    down_events: Vec<DownNotification>,
     restarts: u32,
 }
 
-/// Erlang/OTP-style supervisor managing a group of child actors with restart-intensity protection.
+impl ActorSlot {
+    fn total_queued(&self) -> usize {
+        self.high_mailbox.len() + self.mailbox.len()
+    }
+}
+
+/// Erlang/OTP-style supervisor managing child actors with restart-intensity protection.
 #[derive(Clone, Debug)]
 pub struct Supervisor {
     pub strategy: SupervisionStrategy,
@@ -85,11 +117,19 @@ impl Supervisor {
     }
 }
 
-/// Deterministic in-process Actor System with bounded mailboxes, dead letters & OTP supervision.
+/// Deterministic in-process Actor System with bounded priority mailboxes, OTP supervision,
+/// links/monitors, named registry, pub/sub topics & virtual-clock timers.
 pub struct ActorSystem {
     next_id: u64,
+    next_timer_id: u64,
+    now_ms: u64,
     actors: BTreeMap<ActorId, ActorSlot>,
+    registry: BTreeMap<String, ActorId>,
+    topics: BTreeMap<String, BTreeSet<ActorId>>,
+    monitors: BTreeMap<ActorId, BTreeSet<ActorId>>, // watched -> {watchers}
+    links: BTreeMap<ActorId, BTreeSet<ActorId>>,
     supervisors: Vec<Supervisor>,
+    timers: Vec<ScheduledTimer>,
     dead_letters: Vec<DeadLetter>,
 }
 
@@ -97,10 +137,21 @@ impl ActorSystem {
     pub fn new() -> ActorSystem {
         ActorSystem {
             next_id: 1,
+            next_timer_id: 1,
+            now_ms: 0,
             actors: BTreeMap::new(),
+            registry: BTreeMap::new(),
+            topics: BTreeMap::new(),
+            monitors: BTreeMap::new(),
+            links: BTreeMap::new(),
             supervisors: Vec::new(),
+            timers: Vec::new(),
             dead_letters: Vec::new(),
         }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
     }
 
     pub fn spawn(&mut self, name: &str, mailbox_cap: usize) -> ActorId {
@@ -112,12 +163,79 @@ impl ActorSystem {
                 name: String::from(name),
                 state: ActorState::Running,
                 mailbox_cap: mailbox_cap.max(1),
+                high_mailbox: VecDeque::new(),
                 mailbox: VecDeque::new(),
                 processed: Vec::new(),
+                down_events: Vec::new(),
                 restarts: 0,
             },
         );
         id
+    }
+
+    /// Registers an actor under a unique human-readable service name (`false` if already claimed by a running actor).
+    pub fn register_name(&mut self, service_name: &str, id: ActorId) -> bool {
+        if !self.actors.contains_key(&id) {
+            return false;
+        }
+        if let Some(&existing) = self.registry.get(service_name) {
+            if existing != id && self.actor_state(existing) == Some(ActorState::Running) {
+                return false;
+            }
+        }
+        self.registry.insert(String::from(service_name), id);
+        true
+    }
+
+    pub fn lookup_name(&self, service_name: &str) -> Option<ActorId> {
+        self.registry
+            .get(service_name)
+            .copied()
+            .filter(|&id| self.actor_state(id) == Some(ActorState::Running))
+    }
+
+    /// Subscribes `id` to a named pub/sub topic.
+    pub fn subscribe_topic(&mut self, topic: &str, id: ActorId) {
+        if self.actors.contains_key(&id) {
+            self.topics
+                .entry(String::from(topic))
+                .or_default()
+                .insert(id);
+        }
+    }
+
+    /// Publishes `payload` to all subscribers of `topic`, returning count of successfully enqueued envelopes.
+    pub fn publish_topic(&mut self, topic: &str, from: Option<ActorId>, correlation_id: u64, payload: &[u8]) -> usize {
+        let Some(subs) = self.topics.get(topic).cloned() else {
+            return 0;
+        };
+        let mut delivered = 0usize;
+        for sub in subs {
+            if self.send(Envelope {
+                from,
+                to: sub,
+                correlation_id,
+                payload: payload.to_vec(),
+            }) {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// Unilateral Erlang monitor: if `watched` permanently transitions to `Stopped`, `watcher` receives `DownNotification`.
+    pub fn monitor(&mut self, watcher: ActorId, watched: ActorId) {
+        if self.actors.contains_key(&watcher) && self.actors.contains_key(&watched) {
+            self.monitors.entry(watched).or_default().insert(watcher);
+        }
+    }
+
+    /// Bidirectional Erlang link: if either actor permanently stops abnormally, the peer crashes too.
+    pub fn link(&mut self, a: ActorId, b: ActorId) {
+        if a != b && self.actors.contains_key(&a) && self.actors.contains_key(&b) {
+            self.links.entry(a).or_default().insert(b);
+            self.links.entry(b).or_default().insert(a);
+        }
     }
 
     pub fn add_supervisor(&mut self, sup: Supervisor) -> usize {
@@ -126,8 +244,17 @@ impl ActorSystem {
         idx
     }
 
-    /// Sends an envelope to `to`; routes to `dead_letters` if unknown, stopped, or mailbox full.
+    /// Sends a normal-priority envelope to `to`; routes to `dead_letters` if unknown, stopped, or mailbox full.
     pub fn send(&mut self, env: Envelope) -> bool {
+        self.send_inner(env, false)
+    }
+
+    /// Sends a high-priority control/system envelope preempting normal queued messages.
+    pub fn send_priority(&mut self, env: Envelope) -> bool {
+        self.send_inner(env, true)
+    }
+
+    fn send_inner(&mut self, env: Envelope, high_priority: bool) -> bool {
         let Some(slot) = self.actors.get_mut(&env.to) else {
             self.dead_letters.push(DeadLetter {
                 envelope: env,
@@ -142,23 +269,110 @@ impl ActorSystem {
             });
             return false;
         }
-        if slot.mailbox.len() >= slot.mailbox_cap {
+        if slot.total_queued() >= slot.mailbox_cap {
             self.dead_letters.push(DeadLetter {
                 envelope: env,
                 reason: String::from("mailbox_full"),
             });
             return false;
         }
-        slot.mailbox.push_back(env);
+        if high_priority {
+            slot.high_mailbox.push_back(env);
+        } else {
+            slot.mailbox.push_back(env);
+        }
         true
     }
 
-    /// Deterministically delivers one message per running actor; returns count delivered.
+    /// Schedules a one-shot virtual-clock timer message to `to` after `delay_ms`.
+    pub fn schedule_after(&mut self, delay_ms: u64, to: ActorId, correlation_id: u64, payload: Vec<u8>) -> u64 {
+        let id = self.next_timer_id;
+        self.next_timer_id += 1;
+        self.timers.push(ScheduledTimer {
+            timer_id: id,
+            fire_at_ms: self.now_ms.saturating_add(delay_ms),
+            interval_ms: None,
+            to,
+            correlation_id,
+            payload,
+            cancelled: false,
+        });
+        id
+    }
+
+    /// Schedules a recurring periodic virtual-clock timer message to `to` every `interval_ms` (>= 1 ms).
+    pub fn schedule_every(&mut self, interval_ms: u64, to: ActorId, correlation_id: u64, payload: Vec<u8>) -> u64 {
+        let iv = interval_ms.max(1);
+        let id = self.next_timer_id;
+        self.next_timer_id += 1;
+        self.timers.push(ScheduledTimer {
+            timer_id: id,
+            fire_at_ms: self.now_ms.saturating_add(iv),
+            interval_ms: Some(iv),
+            to,
+            correlation_id,
+            payload,
+            cancelled: false,
+        });
+        id
+    }
+
+    pub fn cancel_timer(&mut self, timer_id: u64) -> bool {
+        for t in &mut self.timers {
+            if t.timer_id == timer_id && !t.cancelled {
+                t.cancelled = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Advances the deterministic virtual clock by `delta_ms`, firing all due timers in timestamp order.
+    pub fn advance_clock(&mut self, delta_ms: u64) -> usize {
+        let target = self.now_ms.saturating_add(delta_ms);
+        let mut fired = 0usize;
+        loop {
+            let mut next_idx: Option<usize> = None;
+            let mut next_ts = u64::MAX;
+            for (idx, t) in self.timers.iter().enumerate() {
+                if !t.cancelled && t.fire_at_ms <= target && t.fire_at_ms < next_ts {
+                    next_ts = t.fire_at_ms;
+                    next_idx = Some(idx);
+                }
+            }
+            let Some(i) = next_idx else {
+                break;
+            };
+            self.now_ms = next_ts;
+            let env = Envelope {
+                from: None,
+                to: self.timers[i].to,
+                correlation_id: self.timers[i].correlation_id,
+                payload: self.timers[i].payload.clone(),
+            };
+            if let Some(iv) = self.timers[i].interval_ms {
+                self.timers[i].fire_at_ms = next_ts.saturating_add(iv);
+            } else {
+                self.timers[i].cancelled = true;
+            }
+            self.send(env);
+            fired += 1;
+        }
+        self.now_ms = target;
+        self.timers.retain(|t| !t.cancelled);
+        fired
+    }
+
+    /// Deterministically delivers one message per running actor (draining high-priority first).
     pub fn step_all(&mut self) -> usize {
         let mut delivered = 0usize;
         for slot in self.actors.values_mut() {
             if slot.state == ActorState::Running {
-                if let Some(env) = slot.mailbox.pop_front() {
+                let next_env = slot
+                    .high_mailbox
+                    .pop_front()
+                    .or_else(|| slot.mailbox.pop_front());
+                if let Some(env) = next_env {
                     slot.processed.push(env);
                     delivered += 1;
                 }
@@ -167,8 +381,75 @@ impl ActorSystem {
         delivered
     }
 
+    /// Delivers one message per running actor into `handler(actor_id, &env) -> Vec<Envelope>`, routing replies.
+    pub fn step_with_handler<F>(&mut self, mut handler: F) -> usize
+    where
+        F: FnMut(ActorId, &Envelope) -> Vec<Envelope>,
+    {
+        let ids: Vec<ActorId> = self.actors.keys().copied().collect();
+        let mut delivered = 0usize;
+        let mut outbound = Vec::new();
+        for id in ids {
+            let Some(slot) = self.actors.get_mut(&id) else {
+                continue;
+            };
+            if slot.state != ActorState::Running {
+                continue;
+            }
+            let next_env = slot
+                .high_mailbox
+                .pop_front()
+                .or_else(|| slot.mailbox.pop_front());
+            if let Some(env) = next_env {
+                let replies = handler(id, &env);
+                slot.processed.push(env);
+                outbound.extend(replies);
+                delivered += 1;
+            }
+        }
+        for out_env in outbound {
+            self.send(out_env);
+        }
+        delivered
+    }
+
+    fn notify_permanent_stop(&mut self, stopped_ids: &[ActorId], reason: &str) {
+        let mut queue: VecDeque<ActorId> = stopped_ids.iter().copied().collect();
+        let mut visited: BTreeSet<ActorId> = stopped_ids.iter().copied().collect();
+
+        while let Some(dead) = queue.pop_front() {
+            if let Some(watchers) = self.monitors.remove(&dead) {
+                for w in watchers {
+                    if let Some(w_slot) = self.actors.get_mut(&w) {
+                        w_slot.down_events.push(DownNotification {
+                            watcher: w,
+                            watched: dead,
+                            reason: String::from(reason),
+                        });
+                    }
+                }
+            }
+            if let Some(peers) = self.links.remove(&dead) {
+                for peer in peers {
+                    if let Some(pset) = self.links.get_mut(&peer) {
+                        pset.remove(&dead);
+                    }
+                    if let Some(pslot) = self.actors.get_mut(&peer) {
+                        if pslot.state != ActorState::Stopped {
+                            pslot.state = ActorState::Stopped;
+                            if visited.insert(peer) {
+                                queue.push_back(peer);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Reports an actor crash at `now_ms`, triggering its supervisor's restart strategy or escalation.
     pub fn report_crash(&mut self, crashed: ActorId, now_ms: u64) -> ActorState {
+        self.now_ms = self.now_ms.max(now_ms);
         let sup_idx = self
             .supervisors
             .iter()
@@ -177,6 +458,7 @@ impl ActorSystem {
             if let Some(slot) = self.actors.get_mut(&crashed) {
                 slot.state = ActorState::Stopped;
             }
+            self.notify_permanent_stop(&[crashed], "unsupervised_crash");
             return ActorState::Stopped;
         };
         let sup = &mut self.supervisors[si];
@@ -190,17 +472,22 @@ impl ActorSystem {
         if sup.restart_timestamps.len() >= sup.max_restarts {
             sup.escalated = true;
             let kids = sup.children.clone();
-            for kid in kids {
+            for &kid in &kids {
                 if let Some(slot) = self.actors.get_mut(&kid) {
                     slot.state = ActorState::Stopped;
                 }
             }
+            self.notify_permanent_stop(&kids, "max_restart_intensity_exceeded");
             return ActorState::Stopped;
         }
         sup.restart_timestamps.push_back(now_ms);
         let targets = match sup.strategy {
             SupervisionStrategy::OneForOne => vec![crashed],
             SupervisionStrategy::OneForAll => sup.children.clone(),
+            SupervisionStrategy::RestForOne => {
+                let pos = sup.children.iter().position(|&c| c == crashed).unwrap_or(0);
+                sup.children[pos..].to_vec()
+            }
         };
         for tid in targets {
             if let Some(slot) = self.actors.get_mut(&tid) {
@@ -225,6 +512,20 @@ impl ActorSystem {
 
     pub fn processed_count(&self, id: ActorId) -> usize {
         self.actors.get(&id).map(|s| s.processed.len()).unwrap_or(0)
+    }
+
+    pub fn processed_messages(&self, id: ActorId) -> &[Envelope] {
+        self.actors
+            .get(&id)
+            .map(|s| s.processed.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn down_notifications(&self, id: ActorId) -> &[DownNotification] {
+        self.actors
+            .get(&id)
+            .map(|s| s.down_events.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn dead_letters(&self) -> &[DeadLetter] {
@@ -254,7 +555,6 @@ mod tests {
 
         assert!(sys.send(Envelope { from: None, to: a, correlation_id: 1, payload: b"ord1".to_vec() }));
         assert!(sys.send(Envelope { from: None, to: a, correlation_id: 2, payload: b"ord2".to_vec() }));
-        // 3rd message overflows bounded mailbox (cap=2) -> dead letter!
         assert!(!sys.send(Envelope { from: None, to: a, correlation_id: 3, payload: b"ord3".to_vec() }));
         assert_eq!(sys.dead_letters().len(), 1);
         assert_eq!(sys.dead_letters()[0].reason, "mailbox_full");
@@ -262,12 +562,120 @@ mod tests {
         assert_eq!(sys.step_all(), 1);
         assert_eq!(sys.processed_count(a), 1);
 
-        // OneForAll restarts both a and b up to max_restarts=2, then escalates & stops both on 3rd crash
         assert_eq!(sys.report_crash(a, 1_000), ActorState::Running);
         assert_eq!((sys.actor_restarts(a), sys.actor_restarts(b)), (1, 1));
         assert_eq!(sys.report_crash(a, 2_000), ActorState::Running);
         assert_eq!((sys.actor_restarts(a), sys.actor_restarts(b)), (2, 2));
         assert_eq!(sys.report_crash(a, 3_000), ActorState::Stopped);
         assert_eq!(sys.actor_state(b), Some(ActorState::Stopped));
+    }
+
+    #[test]
+    fn rest_for_one_restarts_downstream_dependents_while_sparing_upstream() {
+        let mut sys = ActorSystem::new();
+        let db = sys.spawn("db_pool", 4);
+        let cache = sys.spawn("read_cache", 4);
+        let api = sys.spawn("http_worker", 4);
+
+        let mut sup = Supervisor::new(SupervisionStrategy::RestForOne, 3, 60_000);
+        sup.add_child(db);
+        sup.add_child(cache);
+        sup.add_child(api);
+        sys.add_supervisor(sup);
+
+        // Crashing middle child `cache` restarts `cache` and downstream `api`, NOT upstream `db`!
+        assert_eq!(sys.report_crash(cache, 500), ActorState::Running);
+        assert_eq!(sys.actor_restarts(db), 0);
+        assert_eq!(sys.actor_restarts(cache), 1);
+        assert_eq!(sys.actor_restarts(api), 1);
+    }
+
+    #[test]
+    fn priority_control_messages_preempt_normal_fifo_backlog() {
+        let mut sys = ActorSystem::new();
+        let w = sys.spawn("worker", 4);
+        assert!(sys.send(Envelope { from: None, to: w, correlation_id: 1, payload: b"n1".to_vec() }));
+        assert!(sys.send(Envelope { from: None, to: w, correlation_id: 2, payload: b"n2".to_vec() }));
+        assert!(sys.send_priority(Envelope { from: None, to: w, correlation_id: 99, payload: b"STOP".to_vec() }));
+
+        sys.step_all();
+        assert_eq!(sys.processed_messages(w)[0].correlation_id, 99);
+        sys.step_all();
+        assert_eq!(sys.processed_messages(w)[1].correlation_id, 1);
+    }
+
+    #[test]
+    fn erlang_monitors_emit_down_and_bidirectional_links_propagate_termination() {
+        let mut sys = ActorSystem::new();
+        let watcher = sys.spawn("watcher", 4);
+        let a = sys.spawn("linked_a", 4);
+        let b = sys.spawn("linked_b", 4);
+
+        sys.monitor(watcher, b);
+        sys.link(a, b);
+
+        // Unsupervised crash of `a` propagates across link to `b`, which fires DOWN to `watcher`!
+        assert_eq!(sys.report_crash(a, 100), ActorState::Stopped);
+        assert_eq!(sys.actor_state(b), Some(ActorState::Stopped));
+        assert_eq!(sys.actor_state(watcher), Some(ActorState::Running));
+        assert_eq!(sys.down_notifications(watcher).len(), 1);
+        assert_eq!(sys.down_notifications(watcher)[0].watched, b);
+    }
+
+    #[test]
+    fn virtual_clock_one_shot_and_periodic_timers_with_cancellation() {
+        let mut sys = ActorSystem::new();
+        let t = sys.spawn("ticker", 16);
+        let _once = sys.schedule_after(50, t, 10, b"boot".to_vec());
+        let hb = sys.schedule_every(100, t, 20, b"hb".to_vec());
+
+        assert_eq!(sys.advance_clock(250), 3); // 50ms once + 100ms hb + 200ms hb
+        while sys.step_all() > 0 {}
+        assert_eq!(sys.processed_count(t), 3);
+        assert_eq!(sys.processed_messages(t)[0].payload, b"boot");
+
+        assert!(sys.cancel_timer(hb));
+        assert_eq!(sys.advance_clock(300), 0);
+    }
+
+    #[test]
+    fn service_registry_pubsub_topics_and_request_reply_handler_step() {
+        let mut sys = ActorSystem::new();
+        let echo = sys.spawn("echo_svc", 8);
+        let client = sys.spawn("client", 8);
+        let sub = sys.spawn("auditor", 8);
+
+        assert!(sys.register_name("echo", echo));
+        assert!(!sys.register_name("echo", client));
+        assert_eq!(sys.lookup_name("echo"), Some(echo));
+
+        sys.subscribe_topic("events", client);
+        sys.subscribe_topic("events", sub);
+        assert_eq!(sys.publish_topic("events", Some(echo), 7, b"ready"), 2);
+        sys.step_all();
+        assert_eq!(sys.processed_count(sub), 1);
+
+        // Request -> Reply via step_with_handler
+        sys.send(Envelope {
+            from: Some(client),
+            to: echo,
+            correlation_id: 42,
+            payload: b"ping".to_vec(),
+        });
+        sys.step_with_handler(|me, env| {
+            if me == echo && env.payload == b"ping" {
+                if let Some(reply_to) = env.from {
+                    return vec![Envelope {
+                        from: Some(me),
+                        to: reply_to,
+                        correlation_id: env.correlation_id,
+                        payload: b"pong".to_vec(),
+                    }];
+                }
+            }
+            Vec::new()
+        });
+        sys.step_all();
+        assert_eq!(sys.processed_messages(client).last().unwrap().payload, b"pong");
     }
 }
